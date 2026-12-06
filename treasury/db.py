@@ -231,6 +231,87 @@ CREATE TABLE IF NOT EXISTS ious (
     signed_at      TEXT NOT NULL,
     note           TEXT
 );
+
+-- Re-issuance archive (发行档案) -----------------------------------------
+-- An issuance window opens only when real old-bond principal is confirmed;
+-- every note issued through a window carries that window's value date.
+CREATE TABLE IF NOT EXISTS reissue_windows (
+    id          INTEGER PRIMARY KEY,
+    label       TEXT NOT NULL UNIQUE,
+    series_id   INTEGER NOT NULL REFERENCES series(id),
+    opened_at   TEXT NOT NULL,
+    value_date  TEXT NOT NULL,
+    note        TEXT
+);
+
+-- Per-serial release basis (逐号依据): one row per old serial, linking the
+-- actual redemption receipt that completed its principal to re-issuable face.
+-- A mere notice (预告) stays 'announced' with zero released face; it never
+-- backs a new note until real cash turns it 'released'.
+CREATE TABLE IF NOT EXISTS reissue_releases (
+    id                  INTEGER PRIMARY KEY,
+    old_bond_id         INTEGER NOT NULL UNIQUE REFERENCES bonds(id),
+    notice_label        TEXT NOT NULL UNIQUE,
+    receipt_id          INTEGER REFERENCES redemption_receipts(id),
+    window_id           INTEGER REFERENCES reissue_windows(id),
+    face_cents          INTEGER NOT NULL,
+    released_face_cents INTEGER NOT NULL DEFAULT 0,
+    status              TEXT NOT NULL CHECK (status IN ('announced','released')),
+    announced_at        TEXT NOT NULL,
+    effective_at        TEXT,
+    note                TEXT
+);
+
+-- Subscription book (申购簿) ---------------------------------------------
+-- Per-account cap (单户金额限制): a bid may never take a holder past it.
+CREATE TABLE IF NOT EXISTS subscriber_limits (
+    id         INTEGER PRIMARY KEY,
+    holder_id  INTEGER NOT NULL UNIQUE REFERENCES holders(id),
+    cap_cents  INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subscription_bids (
+    id                   INTEGER PRIMARY KEY,
+    label                TEXT NOT NULL UNIQUE,
+    holder_id            INTEGER NOT NULL REFERENCES holders(id),
+    series_id            INTEGER NOT NULL REFERENCES series(id),
+    requested_face_cents INTEGER NOT NULL,
+    price_cents          INTEGER NOT NULL,
+    whole_lot            INTEGER NOT NULL DEFAULT 0,
+    lot_face_cents       INTEGER NOT NULL DEFAULT 0,
+    registered_at        TEXT NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active','partial','filled')),
+    note                 TEXT
+);
+
+-- One row per new note (票号): traceable to the exact release/window that
+-- backs it. The note itself also lives in bonds/series under the NEW series,
+-- so old-debt receipts can never overwrite the new-note archive.
+CREATE TABLE IF NOT EXISTS note_allocations (
+    id             INTEGER PRIMARY KEY,
+    bid_id         INTEGER NOT NULL REFERENCES subscription_bids(id),
+    release_id     INTEGER NOT NULL REFERENCES reissue_releases(id),
+    window_id      INTEGER NOT NULL REFERENCES reissue_windows(id),
+    note_bond_id   INTEGER NOT NULL UNIQUE REFERENCES bonds(id),
+    serial         TEXT NOT NULL UNIQUE,
+    face_cents     INTEGER NOT NULL,
+    price_cents    INTEGER NOT NULL,
+    proceeds_cents INTEGER NOT NULL,
+    value_date     TEXT NOT NULL,
+    allocated_at   TEXT NOT NULL
+);
+
+-- Subscription cash actually credited (入账认购款 / 实到账款).
+CREATE TABLE IF NOT EXISTS subscription_cash (
+    id            INTEGER PRIMARY KEY,
+    bid_id        INTEGER NOT NULL REFERENCES subscription_bids(id),
+    allocation_id INTEGER NOT NULL UNIQUE REFERENCES note_allocations(id),
+    amount_cents  INTEGER NOT NULL,
+    received_at   TEXT NOT NULL,
+    ref_label     TEXT NOT NULL UNIQUE
+);
 """
 
 

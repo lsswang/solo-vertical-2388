@@ -11,6 +11,10 @@ Usage examples::
     python3 -m treasury.cli new-obligation demo.sqlite ORD-NEW ordinary 20000 \
         2026-12-04T15:00:00 AGR-ORD-002 Pensioner-N
     python3 -m treasury.cli flow demo.sqlite ORD-Q4#1
+    python3 -m treasury.cli reissue-seed demo.sqlite
+    python3 -m treasury.cli capacity demo.sqlite RI27
+    python3 -m treasury.cli bids demo.sqlite
+    python3 -m treasury.cli place demo.sqlite RI27 2026-12-07T11:00:00
 
 ``init`` seeds the bond series, the call announcement, the two real
 redemption batches and the pension receipts exactly as in the brief.
@@ -21,7 +25,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from . import bonds, pension
+from . import bonds, pension, reissue, subscription
 from .db import connect, money
 from .scenario import redeem_named_two_batches, seed_bonds, seed_pensions
 
@@ -137,6 +141,63 @@ def cmd_earmark(args):
     print(f"earmark {em}: {money(args.amount_cents)} of {args.receipt} -> {args.obligation}")
 
 
+def cmd_reissue_seed(args):
+    from .scenario import seed_reissue_books
+    conn = _open(args.path)
+    seed_reissue_books(conn)
+    print("seeded OLD26 call (OLD-1/OLD-2), RI27 re-issue series and two preview notices")
+    print("  notices reserve nothing: run receipts + reissue-sync to open real capacity")
+
+
+def cmd_reissue_sync(args):
+    conn = _open(args.path)
+    res = reissue.sync_releases(conn, args.window, args.series, args.as_of)
+    print(f"window {args.window}: released={money(res['released_face_cents'])} "
+          f"waiting={money(res['waiting_face_cents'])}")
+    for r in res["released"]:
+        print(f"  {r['notice_label']}: effective={r['effective_at']}")
+
+
+def cmd_capacity(args):
+    conn = _open(args.path)
+    rep = reissue.capacity_report(conn, args.series)
+    print(f"{rep['series']}: released={money(rep['released_face_cents'])} "
+          f"allocated={money(rep['allocated_face_cents'])} "
+          f"free={money(rep['free_face_cents'])} waiting={money(rep['waiting_face_cents'])}")
+    for r in rep["releases"]:
+        print(
+            f"  {r['old_series']}/{r['old_serial']} ({r['notice']}): {r['status']} "
+            f"released={money(r['released_face_cents'])} free={money(r['free_face_cents'])} "
+            f"receipt={r['receipt']} effective={r['effective_at']} window={r['window']}"
+        )
+
+
+def cmd_bids(args):
+    conn = _open(args.path)
+    for b in subscription.open_bids(conn):
+        print(
+            f"{b['bid']} {b['holder']}: status={b['status']} "
+            f"requested={money(b['requested_face_cents'])} "
+            f"allocated={money(b['allocated_face_cents'])} cap={money(b['cap_cents'])} "
+            f"whole_lot={b['whole_lot']} cash={money(b['cash_received_cents'])}"
+        )
+        for n in b["notes"]:
+            print(f"    {n['serial']} value={n['value_date'][:10]} proceeds={money(n['proceeds_cents'])}")
+
+
+def cmd_place(args):
+    conn = _open(args.path)
+    res = subscription.place(conn, args.series, args.as_of)
+    print(f"placement @ {res['as_of']}: {len(res['notes'])} note(s), "
+          f"cash={money(res['cash_received_cents'])}, "
+          f"free released face left={money(res['remaining_released_face_cents'])}")
+    for n in res["notes"]:
+        print(f"  {n['serial']} -> {n['bid']} value={n['value_date']} "
+              f"face={money(n['face_cents'])} proceeds={money(n['proceeds_cents'])}")
+    for s in res["skipped"]:
+        print(f"  skipped {s['bid']}: {s['reason']}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="treasury.cli", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -196,6 +257,32 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("obligation")
     s.add_argument("amount_cents", type=int)
     s.set_defaults(func=cmd_earmark)
+
+    s = sub.add_parser("reissue-seed", help="seed OLD26 call, RI27 series, preview notices")
+    s.add_argument("path")
+    s.set_defaults(func=cmd_reissue_seed)
+
+    s = sub.add_parser("reissue-sync", help="turn really received principal into capacity")
+    s.add_argument("path")
+    s.add_argument("window")
+    s.add_argument("series")
+    s.add_argument("as_of")
+    s.set_defaults(func=cmd_reissue_sync)
+
+    s = sub.add_parser("capacity")
+    s.add_argument("path")
+    s.add_argument("series")
+    s.set_defaults(func=cmd_capacity)
+
+    s = sub.add_parser("bids")
+    s.add_argument("path")
+    s.set_defaults(func=cmd_bids)
+
+    s = sub.add_parser("place")
+    s.add_argument("path")
+    s.add_argument("series")
+    s.add_argument("as_of")
+    s.set_defaults(func=cmd_place)
     return p
 
 

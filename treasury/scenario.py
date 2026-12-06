@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from . import bonds, pension
+from . import bonds, pension, reissue, subscription
 from .db import connect, money
 
 VAL = 100 * 100  # one "值" = 100.00
@@ -332,6 +332,231 @@ def scenario_reload(db_path: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Re-issuance archive + subscription book (local synthetic experiment)
+#
+# Two old notes of the same week: OLD-1's principal is really received in the
+# morning, OLD-2's is only a preview at noon and stays under afternoon review.
+# Re-issuable face therefore opens one note at a time, driven by actual cash.
+# ---------------------------------------------------------------------------
+
+REDAY = "2026-12-07"          # the shared redemption / value week
+LATE_DAY = "2026-12-08"       # the late, back-filled receipt day
+OLD_FACE = VAL                # 100.00 per old note
+NEW_FACE = VAL                # new notes keep the same denomination
+
+
+def _old_coupon_cents(conn) -> int:
+    """Accrued coupon one 100.00 OLD26 note owes at redemption.
+
+    Both coupon periods settle on or before the redemption date (the second
+    period ends exactly on it), so a redemption receipt must clear both.
+    """
+    first = bonds.coupon_amount(OLD_FACE, 500, "2026-01-01", "2026-07-01")
+    second = bonds.coupon_amount(OLD_FACE, 400, "2026-07-01", f"{REDAY}T00:00:00")
+    return first + second
+
+
+def seed_reissue_books(conn: sqlite3.Connection) -> dict:
+    """Old sinking-fund series + call, and the new re-issue series."""
+    periods_old = [
+        ("2026-01-01", "2026-07-01", "2026-07-01"),
+        ("2026-07-01", f"{REDAY}T00:00:00", f"{REDAY}T00:00:00"),
+    ]
+    bonds.create_series(
+        conn, code="OLD26", name="Old sinking-fund 5% notes", face_cents=OLD_FACE,
+        coupon_rate_bp=500, post_call_rate_bp=400,
+        coupon_paid_through="2026-07-01", maturity_date="2027-01-01",
+        periods=periods_old, created_at=_ts("2026-01-01"),
+    )
+    for serial in ("OLD-1", "OLD-2", "OLD-3"):
+        bonds.issue_bond(conn, "OLD26", serial, "Holder-A", created_at=_ts("2026-01-01"))
+
+    bonds.create_announcement(
+        conn, label="CALL-RE-01", series_code="OLD26",
+        redemption_date=_ts(REDAY), registration_cutoff="2026-11-30",
+        bond_serials=["OLD-1", "OLD-2"], created_at=_ts("2026-11-20"),
+        note="two same-week old notes scheduled for early redemption",
+    )
+
+    # New series: its own coupon group (4%), its own serials and value dates.
+    periods_new = [
+        (f"{REDAY}T00:00:00", "2027-06-07T00:00:00", "2027-06-07T00:00:00"),
+        ("2027-06-07T00:00:00", "2027-12-07T00:00:00", "2027-12-07T00:00:00"),
+    ]
+    reissue.create_reissue_series(
+        conn, code="RI27", name="Re-issue 4% notes", face_cents=NEW_FACE,
+        coupon_rate_bp=400, value_date=_ts(REDAY), maturity_date="2027-12-07",
+        periods=periods_new, created_at=_ts(REDAY, "08:00:00"),
+    )
+
+    # Paper-only previews of both redemptions before any cash moves.
+    reissue.register_expected_redemption(
+        conn, "NOTICE-OLD-1", "OLD26", "OLD-1", _ts(REDAY, "07:30:00"),
+        note="morning redemption previewed",
+    )
+    reissue.register_expected_redemption(
+        conn, "NOTICE-OLD-2", "OLD26", "OLD-2", _ts(REDAY, "07:30:00"),
+        note="afternoon redemption previewed; review pending",
+    )
+    return {"old_coupon_cents": _old_coupon_cents(conn)}
+
+
+def scenario_reissue_window(db_path: str = ":memory:") -> dict:
+    """Windowed route (route a): open new notes each time cash is verified.
+
+    Holder-Jia accepts instalment notes (分期出号); Holder-Yi bids a higher
+    paper price but accepts whole lots only (只接整组). The morning receipt
+    frees one note; Yi's whole lot cannot complete and is skipped. The
+    back-filled second receipt frees the second note next day.
+    """
+    conn = connect(db_path)
+    seed = seed_reissue_books(conn)
+    per_note = OLD_FACE + seed["old_coupon_cents"]
+
+    # Paper previews alone release nothing.
+    preview = reissue.capacity_report(conn, "RI27")
+
+    # Morning: OLD-1 principal is really received.
+    bonds.apply_redemption_receipt(
+        conn, "CALL-RE-01", "RC-MORN", per_note,
+        _ts(REDAY, "09:00:00"), ["OLD-1"], note="morning confirmed receipt",
+    )
+    morning_sync = reissue.sync_releases(
+        conn, "WIN-MORN", "RI27", _ts(REDAY, "10:00:00"),
+        note="morning issuance window",
+    )
+
+    # Bids: Jia 2 notes, instalment-friendly at par; Yi 1 whole lot at 101.50.
+    subscription.set_account_cap(conn, "Holder-Jia", 2 * NEW_FACE, _ts(REDAY, "08:30:00"))
+    subscription.set_account_cap(conn, "Holder-Yi", 2 * NEW_FACE, _ts(REDAY, "08:30:00"))
+    subscription.register_bid(
+        conn, "BID-JIA", "Holder-Jia", "RI27", 2 * NEW_FACE, price_cents=10000,
+        whole_lot=False, registered_at=_ts(REDAY, "08:45:00"),
+        note="accepts instalment numbering",
+    )
+    subscription.register_bid(
+        conn, "BID-YI", "Holder-Yi", "RI27", NEW_FACE, price_cents=10150,
+        whole_lot=True, lot_face_cents=NEW_FACE, registered_at=_ts(REDAY, "13:00:00"),
+        note="whole lot only, higher paper price",
+    )
+
+    morning_place = subscription.place(conn, "RI27", _ts(REDAY, "11:00:00"))
+    jia_after_morning = subscription.bid_report(conn, "BID-JIA")
+    yi_after_morning = subscription.bid_report(conn, "BID-YI")
+
+    # Afternoon review: OLD-2 is still only a preview; an attempted sync frees
+    # nothing because no real receipt has completed its principal.
+    afternoon_sync = reissue.sync_releases(
+        conn, "WIN-AFT", "RI27", _ts(REDAY, "15:00:00"),
+        note="afternoon review window: nothing confirmed yet",
+    )
+    afternoon_place = subscription.place(conn, "RI27", _ts(REDAY, "16:00:00"))
+
+    # Next morning the late receipt is back-filled and verified.
+    bonds.apply_redemption_receipt(
+        conn, "CALL-RE-01", "RC-LATE", per_note,
+        _ts(LATE_DAY, "09:30:00"), ["OLD-2"], note="late back-filled receipt",
+    )
+    late_sync = reissue.sync_releases(
+        conn, "WIN-LATE", "RI27", _ts(LATE_DAY, "10:00:00"),
+        note="late receipt issuance window",
+    )
+    late_place = subscription.place(conn, "RI27", _ts(LATE_DAY, "11:00:00"))
+
+    return {
+        "conn": conn,
+        "preview": preview,
+        "morning_sync": morning_sync,
+        "morning_place": morning_place,
+        "afternoon_sync": afternoon_sync,
+        "afternoon_place": afternoon_place,
+        "late_sync": late_sync,
+        "late_place": late_place,
+        "capacity": reissue.capacity_report(conn, "RI27"),
+        "jia": subscription.bid_report(conn, "BID-JIA"),
+        "yi": subscription.bid_report(conn, "BID-YI"),
+        "cash": subscription.cash_received(conn),
+    }
+
+
+def scenario_cap_lowered(db_path: str = ":memory:") -> dict:
+    """Preview-only -> real release -> lower the compliant quantity.
+
+    Built as two side-by-side books on identical cash so the effect of lowering
+    Jia's single-account cap is measured directly: in the adjusted book Jia is
+    capped at one note before the late window, so the late release flows to Yi's
+    whole lot instead of Jia's second instalment. Placement numbers and the
+    cash actually credited both change; already-issued notes are never clawed
+    back.
+    """
+    def build(lower_cap: bool) -> dict:
+        c = connect(":memory:")
+        seed = seed_reissue_books(c)
+        per_note = OLD_FACE + seed["old_coupon_cents"]
+
+        bonds.apply_redemption_receipt(
+            c, "CALL-RE-01", "RC-MORN", per_note,
+            _ts(REDAY, "09:00:00"), ["OLD-1"],
+        )
+        reissue.sync_releases(c, "WIN-MORN", "RI27", _ts(REDAY, "10:00:00"))
+
+        subscription.set_account_cap(c, "Holder-Jia", 2 * NEW_FACE, _ts(REDAY, "08:30:00"))
+        subscription.set_account_cap(c, "Holder-Yi", 2 * NEW_FACE, _ts(REDAY, "08:30:00"))
+        subscription.register_bid(
+            c, "BID-JIA", "Holder-Jia", "RI27", 2 * NEW_FACE, 10000,
+            registered_at=_ts(REDAY, "08:45:00"),
+        )
+        subscription.register_bid(
+            c, "BID-YI", "Holder-Yi", "RI27", NEW_FACE, 10150,
+            whole_lot=True, lot_face_cents=NEW_FACE, registered_at=_ts(REDAY, "13:00:00"),
+        )
+        first = subscription.place(c, "RI27", _ts(REDAY, "11:00:00"))
+
+        # The preview of OLD-2 never funds anything before its real arrival.
+        preview_cap = reissue.capacity_report(c, "RI27")["free_face_cents"]
+
+        if lower_cap:
+            # Jia's compliant quantity is reduced; the morning note is kept.
+            subscription.set_account_cap(c, "Holder-Jia", NEW_FACE, _ts(REDAY, "14:00:00"))
+
+        bonds.apply_redemption_receipt(
+            c, "CALL-RE-01", "RC-LATE", per_note,
+            _ts(LATE_DAY, "09:30:00"), ["OLD-2"],
+        )
+        reissue.sync_releases(c, "WIN-LATE", "RI27", _ts(LATE_DAY, "10:00:00"))
+        second = subscription.place(c, "RI27", _ts(LATE_DAY, "11:00:00"))
+        return {
+            "conn": c,
+            "first": first,
+            "free_while_preview_only": preview_cap,
+            "second": second,
+            "jia": subscription.bid_report(c, "BID-JIA"),
+            "yi": subscription.bid_report(c, "BID-YI"),
+            "cash": subscription.cash_received(c),
+        }
+
+    return {"normal": build(False), "cap_lowered": build(True)}
+
+
+def scenario_reissue_amendment_no_capacity(db_path: str = ":memory:") -> dict:
+    """Amending the named old serial changes the call but frees no capacity.
+
+    Mirrors the bond-desk amendment rule on the re-issuance side: the release
+    basis is tied to actual principal, so swapping the announced serial while
+    no cash has moved leaves the re-issuable face at zero.
+    """
+    conn = connect(db_path)
+    seed_reissue_books(conn)
+    bonds.amend_announcement(
+        conn, "CALL-RE-01", _ts(REDAY, "08:00:00"),
+        remove_serial="OLD-2", add_serial="OLD-3",
+        reason="registration correction before any cash arrives",
+    )
+    sync = reissue.sync_releases(conn, "WIN-CHECK", "RI27", _ts(REDAY, "10:00:00"))
+    return {"conn": conn, "sync": sync, "capacity": reissue.capacity_report(conn, "RI27")}
+
+
+# ---------------------------------------------------------------------------
 # Console report
 # ---------------------------------------------------------------------------
 
@@ -388,6 +613,53 @@ def print_main() -> None:
     print(f"  after restriction : {swap['after']['status']} "
           f"(receipt amount unchanged = {money(swap['receipt_after']['amount_cents'])}, "
           f"received_at = {swap['receipt_after']['received_at']})")
+
+    print("\n" + "=" * 72)
+    print("RE-ISSUE WINDOWS (real principal -> re-issuable face, per serial)")
+    print("=" * 72)
+    ri = scenario_reissue_window()
+    print(f"  paper previews only: released={money(ri['preview']['released_face_cents'])} "
+          f"waiting={money(ri['preview']['waiting_face_cents'])} (zero capacity)")
+    print("  morning receipt RC-MORN (OLD-1 real):")
+    for r in ri["morning_sync"]["released"]:
+        row = next(x for x in ri["capacity"]["releases"] if x["notice"] == r["notice_label"])
+        print(f"    {row['old_serial']} -> {money(r['released_face_cents'])} face, "
+              f"receipt={row['receipt']} effective={r['effective_at']} window={row['window']}")
+    print(f"  morning placement: {len(ri['morning_place']['notes'])} note(s), "
+          f"skipped={[s['bid'] for s in ri['morning_place']['skipped']]}")
+    for n in ri["morning_place"]["notes"]:
+        print(f"    {n['serial']} -> {n['bid']} value_date={n['value_date'][:10]} "
+              f"proceeds={money(n['proceeds_cents'])}")
+    print(f"  afternoon review (OLD-2 still preview): newly released "
+          f"{money(ri['afternoon_sync']['released_face_cents'] - ri['morning_sync']['released_face_cents'])}, "
+          f"placement notes={len(ri['afternoon_place']['notes'])}")
+    print("  late receipt RC-LATE (OLD-2 back-filled):")
+    for r in ri["late_sync"]["released"]:
+        if r["notice_label"] == "NOTICE-OLD-2":
+            print(f"    OLD-2 -> {money(r['released_face_cents'])} face, "
+                  f"effective={r['effective_at']}")
+    for n in ri["late_place"]["notes"]:
+        print(f"    {n['serial']} -> {n['bid']} value_date={n['value_date'][:10]} "
+              f"proceeds={money(n['proceeds_cents'])}")
+    print(f"  Jia: status={ri['jia']['status']} notes={[n['serial'] for n in ri['jia']['notes']]} "
+          f"cash={money(ri['jia']['cash_received_cents'])}")
+    print(f"  Yi : status={ri['yi']['status']} notes={[n['serial'] for n in ri['yi']['notes']]} "
+          f"cash={money(ri['yi']['cash_received_cents'])}")
+    print(f"  total subscription cash really received: {money(ri['cash']['total_cents'])}")
+
+    print("\n" + "=" * 72)
+    print("CAP LOWERED: preview -> real release -> compliant quantity cut")
+    print("=" * 72)
+    cmp_res = scenario_cap_lowered()
+    for branch in ("normal", "cap_lowered"):
+        b = cmp_res[branch]
+        print(f"  [{branch}] free face while OLD-2 preview-only: "
+              f"{money(b['free_while_preview_only'])}")
+        print(f"    Jia notes={[n['serial'] for n in b['jia']['notes']]} "
+              f"status={b['jia']['status']} cash={money(b['jia']['cash_received_cents'])}")
+        print(f"    Yi  notes={[n['serial'] for n in b['yi']['notes']]} "
+              f"status={b['yi']['status']} cash={money(b['yi']['cash_received_cents'])}")
+        print(f"    total cash received={money(b['cash']['total_cents'])}")
 
 
 if __name__ == "__main__":
